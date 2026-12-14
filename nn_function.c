@@ -2,6 +2,8 @@
 # include <stdio.h>
 # include <math.h>
 # include <chrono>
+#include <cstdint>
+#include <string.h>
 
 #include <immintrin.h> // AVX2 指令集，加速 Linear 层 及其 权重更新 
 //#include <omp.h> // OpenMP（Open Multi-Processing）并行编程接口，用于多线程加速。例：#pragma omp parallel for
@@ -49,9 +51,10 @@ void XavierInitialize(float* weightTensor, int rows, int cols) {
     // Xavier initialization for Sigmoid or Tanh
     float scale = sqrt(6.0f / (rows + cols));
     for (int i = 0; i < rows; i++) {
-        for (int j = 0; j < cols; j++) {
+        for (int j = 0; j < cols - 1; j++) {
             weightTensor[i * cols + j] = ((float)rand() / RAND_MAX) * 2 * scale - scale;
         }
+        weightTensor[i * cols + cols - 1] = 0.0f;
     }
 }
 void HeInitialize(float* weightTensor, int rows, int cols) {
@@ -63,14 +66,23 @@ void HeInitialize(float* weightTensor, int rows, int cols) {
         }
     }
 }
-void RandomizeFilterTensor(float* filterTensor, int kernelsNum, int channels, int filterWidth, int filterHeight) {
-    int kernelSize = kernelsNum * filterWidth * filterHeight * channels;
-    for (int i = 0; i < kernelSize; i++)
-        filterTensor[i] = ((rand() % 2000) / 10000.0f) - 0.1;
+void RandomizeFilterTensor(float* filterTensor,
+    int kernelsNum, int channels,
+    int filterWidth, int filterHeight) {
+
+    int fan_in = channels * filterWidth * filterHeight;
+    float scale = sqrtf(6.0f / fan_in);
+
+    int count = kernelsNum * fan_in;
+
+    for (int i = 0; i < count; i++) {
+        float r = (float)rand() / RAND_MAX;
+        filterTensor[i] = (2.0f * r - 1.0f) * scale;
+    }
 }
 
 // weight update functions
-void UpdateLinearWeight(float* weightTensor, float* fcInputTensor, float* layerGradTensor, 
+void UpdateLinearWeight(float* weightTensor, float* fcInputTensor, float* layerGradTensor,
     int neuronNum, int inputLength, float learningRate) {
     for (int j = 0; j < neuronNum; j++) {
         for (int k = 0; k < inputLength; k++) {
@@ -117,7 +129,7 @@ void UpdateLinearWeight_AVX2(float* weightTensor, float* fcInputTensor, float* l
         weightTensor[j * (inputLength + 1) + inputLength] -= learningRate * grad;
     }
 }
-void UpdateFilterAndBias(float* filterTensor, float* filterBias, float* dFilterTensor, float* dFilterBias, 
+void UpdateFilterAndBias(float* filterTensor, float* filterBias, float* dFilterTensor, float* dFilterBias,
     int filterNum, int filterChannels, int filterWidth, int filterHeight, float learningRate) {
     int oneFilterSize = filterWidth * filterHeight * filterChannels;
     for (int filterIndex = 0; filterIndex < filterNum; filterIndex++) {
@@ -125,7 +137,7 @@ void UpdateFilterAndBias(float* filterTensor, float* filterBias, float* dFilterT
             int filterPos = filterIndex * oneFilterSize + pos;
             filterTensor[filterPos] -= learningRate * dFilterTensor[filterPos];
         }
-        dFilterBias[filterIndex] -= learningRate * dFilterBias[filterIndex];
+        filterBias[filterIndex] -= learningRate * dFilterBias[filterIndex];
     }
 }
 
@@ -151,11 +163,11 @@ float Linear_AVX2(float* inputTensor, int inputSize, float* weightTensor) {
 
     // 水平求和（sum_vec 的 8 个 float 相加）
     float sum = 0;
-	float sum_array[8];
+    float sum_array[8];
     _mm256_storeu_ps(sum_array, sum_vec);
 
-    sum += sum_array[0] + sum_array[1] + sum_array[2] + sum_array[3] + 
-           sum_array[4] + sum_array[5] + sum_array[6] + sum_array[7];
+    sum += sum_array[0] + sum_array[1] + sum_array[2] + sum_array[3] +
+        sum_array[4] + sum_array[5] + sum_array[6] + sum_array[7];
 
     // 处理剩余元素（不足 8 个的部分）
     for (; i < inputSize; i++) {
@@ -167,11 +179,43 @@ float Linear_AVX2(float* inputTensor, int inputSize, float* weightTensor) {
 
     return sum;
 }
+float Linear_AVX512(float* inputTensor, int inputSize, float* weightTensor) {
+    __m512 sum_vec = _mm512_setzero_ps();  // 初始化累加器（16个float）
+    int i = 0;
+
+    // 每次处理16个float（AVX512 512位）
+    for (; i <= inputSize - 16; i += 16) {
+        __m512 input = _mm512_load_ps(&inputTensor[i]);  // 加载16个float
+        __m512 weight = _mm512_load_ps(&weightTensor[i]); // 加载16个float
+        sum_vec = _mm512_fmadd_ps(input, weight, sum_vec); // 乘加融合
+    }
+
+    // 水平求和（sum_vec的16个float相加）
+    float sum = 0;
+    float sum_array[16];
+    _mm512_storeu_ps(sum_array, sum_vec);
+
+    // 手动展开求和（比用_mm512_reduce_add_ps可能更快）
+    sum += sum_array[0] + sum_array[1] + sum_array[2] + sum_array[3] +
+        sum_array[4] + sum_array[5] + sum_array[6] + sum_array[7] +
+        sum_array[8] + sum_array[9] + sum_array[10] + sum_array[11] +
+        sum_array[12] + sum_array[13] + sum_array[14] + sum_array[15];
+
+    // 处理剩余元素（不足16个的部分）
+    for (; i < inputSize; i++) {
+        sum += inputTensor[i] * weightTensor[i];
+    }
+
+    // 加偏置项（假设偏置在weightTensor的末尾）
+    sum += weightTensor[inputSize];
+
+    return sum;
+}
 inline float ReLU(float x) {
     return x > 0 ? x : 0.0f;
 }
-inline float LeakyReLU(float x) {
-    return x > 0 ? x : 0.01f * x;
+inline float LeakyReLU(float x, float k) {
+    return x > 0 ? x : -k * x;
 }
 float Sigmoid(float x) {
     return 1.0f / (1.0f + exp(-x));
@@ -179,10 +223,6 @@ float Sigmoid(float x) {
 float Tanh(float x) {
     return (exp(x) - exp(-x)) / (exp(x) + exp(-x));
 }
-float NoGrad(float x) {
-    return 1.0f;
-}
-
 void Softmax(float* inputTensor, float* outputTensor, int length) {
     float maxVal = inputTensor[0];
     for (int i = 1; i < length; i++) {
@@ -239,6 +279,9 @@ void TanhVector(float* inputTensor, int length, float* outputTensor) {
         outputTensor[i] = Tanh(inputTensor[i]);
     }
 }
+float NoGrad(float x) {
+    return 1.0f;
+}
 void NoGradVector(float* inputTensor, int length, float* outputTensor) {
     for (int i = 0; i < length; i++) {
         outputTensor[i] = NoGrad(inputTensor[i]);
@@ -259,6 +302,7 @@ void LinearVectorDerivative(float* inputDerivativeTensor, float* outputDerivativ
     // inputTensor 是 Loss 相对 Linear 的梯度，outputTensor 是我们要求的梯度（Loss 对 Linear 上一层的梯度）
     // linearInputLength 是输入的维度，outputLength 是输出的维度（本层神经元数），weightTensor 是本层权重
     for (int j = 0; j < linearInputLength; j++) {
+        // 清零梯度
         outputDerivativeTensor[j] = 0;
         for (int k = 0; k < linearOutputLength; k++) {
             outputDerivativeTensor[j] += inputDerivativeTensor[k] * weightTensor[k * (linearInputLength + 1) + j];
@@ -301,8 +345,8 @@ void Padding(float* inputTensor, float* paddedTensor, int inputChannels, int inp
 
 // convolution functions and their derivatives
 void Conv(float* inputTensor, int inputChannels, int inputWidth, int inputHeight,
-          float* filterTensor, int filterNum, float* filterBias, int filterWidth, int filterHeight, int stride,
-          float* outputTensor, int outputWidth, int outputHeight) {
+    float* filterTensor, int filterNum, float* filterBias, int filterWidth, int filterHeight, int stride,
+    float* outputTensor, int outputWidth, int outputHeight) {
     // 输入 所有 通道的特征图，输入 所有 卷积核，输出 所有 通道的特征图
     // 卷积核可以是任意大小 卷积核的定义：float filter_n[卷积核个数][输入特征图的通道数][卷积核长][卷积核宽]; float filterBias[卷积核个数];
     // 输出特征图的定义：float layer_n_output[卷积核数][输出特征图的行数][输出特征图的列数];
@@ -314,29 +358,39 @@ void Conv(float* inputTensor, int inputChannels, int inputWidth, int inputHeight
     int rightLimit = inputWidth - filterWidth + 1;
     int bottomLimit = inputHeight - filterHeight + 1;
     for (int filterIndex = 0; filterIndex < filterNum; filterIndex++) {
+        int filterBase = filterIndex * oneFilterSize;
+        int outputBase = filterIndex * outputOneChannelSize;
+        float bias = filterBias[filterIndex];
         for (int inputRows = 0, outputRows = 0; inputRows < bottomLimit; inputRows += stride, outputRows++) {
+            int inputRowBase = inputRows * inputWidth;
+            int outputRowBase = outputBase + outputRows * outputWidth;
             for (int inputCols = 0, outputCols = 0; inputCols < rightLimit; inputCols += stride, outputCols++) {
                 float sum = 0.0f;
-                for (int dRows = 0; dRows < filterHeight; dRows++) {
-                    for (int dCols = 0; dCols < filterWidth; dCols++) {
-                        for (int channels = 0; channels < inputChannels; channels++) {
-                            sum += inputTensor[channels * inputOneChannelSize + (inputRows + dRows) * inputWidth + inputCols + dCols] *
-                                filterTensor[filterIndex * oneFilterSize + filterArea * channels + dRows * filterWidth + dCols];
+                int inputBase = inputRowBase + inputCols;
+                int outputIndex = outputRowBase + outputCols;
+                for (int channels = 0; channels < inputChannels; channels++) {
+                    int inputChannelBase = channels * inputOneChannelSize + inputBase;
+                    int filterChannelBase = filterBase + channels * filterArea;
+                    for (int dRows = 0; dRows < filterHeight; dRows++) {
+                        int inputFilterRowBase = inputChannelBase + dRows * inputWidth;
+                        int filterRowBase = filterChannelBase + dRows * filterWidth;
+                        for (int dCols = 0; dCols < filterWidth; dCols++) {
+                            sum += inputTensor[inputFilterRowBase + dCols] * filterTensor[filterRowBase + dCols];
                         }
                     }
                 }
-                outputTensor[filterIndex * outputOneChannelSize + outputRows * outputWidth + outputCols] = sum + filterBias[filterIndex];
+                outputTensor[outputIndex] = sum + bias;
             }
         }
     }
 }
 
-void ConvDerivative(float* dOutput, int outputWidth, int outputHeight,
+void ConvDerivative(float* inputDerivativeTensor, int outputWidth, int outputHeight,
     float* paddedInputTensor, int paddedInputChannels, int paddedInputWidth, int paddedInputHeight,
     float* filterTensor, int filterNum, int filterWidth, int filterHeight, int stride, int paddingW, int paddingH,
     float* dUnpaddedInputTensor, float* dFilterTensor, float* dFilterBias) {
     /*
-        dOutput 是从 Loss 传来的梯度（dLoss / dConv），dUnpaddedInputTensor 是我们要求得的 Loss 对卷积层上一层的梯度
+        inputDerivativeTensor 是从 Loss 传来的梯度（dLoss / dConv），dUnpaddedInputTensor 是我们要求得的 Loss 对卷积层上一层的梯度
         dFilterTensor 是 Loss 对卷积核的梯度，dFilterBias 是 Loss 对卷积核偏置项的梯度
         如果卷积前有 padding，那么就写 W 方向和 H 方向上增加的 0 的数量，如果卷积前没 padding，那么就 paddingW 和 paddingH 为 0
     */
@@ -348,9 +402,9 @@ void ConvDerivative(float* dOutput, int outputWidth, int outputHeight,
     int dUnpaddedInputTensorLength = (paddedInputWidth - 2 * paddingW) * (paddedInputHeight - 2 * paddingH) * paddedInputChannels;
     for (int i = 0; i < dUnpaddedInputTensorLength; i++) dUnpaddedInputTensor[i] = 0.0f;
     int dFilterTensorLength = filterWidth * filterHeight * paddedInputChannels * filterNum;
+    // 清零梯度
     for (int i = 0; i < dFilterTensorLength; i++) dFilterTensor[i] = 0.0f;
-    int dFilterBiasLength = filterNum;
-    for (int i = 0; i < dFilterBiasLength; i++) dFilterBias[i] = 0.0f;
+    for (int i = 0; i < filterNum; i++) dFilterBias[i] = 0.0f;
 
     int filterArea = filterWidth * filterHeight;
 
@@ -367,7 +421,7 @@ void ConvDerivative(float* dOutput, int outputWidth, int outputHeight,
             for (int outputCols = 0; outputCols < outputWidth; outputCols++) {
                 int inputRows = outputRows * stride;
                 int inputCols = outputCols * stride;
-                float dOutputValue = dOutput[filterIndex * outputOneChannelSize + outputRows * outputWidth + outputCols];
+                float inputDerivativeValue = inputDerivativeTensor[filterIndex * outputOneChannelSize + outputRows * outputWidth + outputCols];
 
                 // 更新卷积核和输入张量的梯度
                 for (int dRows = 0; dRows < filterHeight; dRows++) {
@@ -386,24 +440,247 @@ void ConvDerivative(float* dOutput, int outputWidth, int outputHeight,
                                 // 计算未填充输入的实际索引
                                 int unpaddedInputIndex = channels * unpaddedInputArea + unpaddedInputRow * unpaddedInputWidth + unpaddedInputCol;
                                 int filterPos = filterIndex * oneFilterSize + channels * filterArea + dRows * filterWidth + dCols;
-
                                 // 更新卷积核的梯度
-                                dFilterTensor[filterPos] += paddedInputTensor[paddedInputRow * paddedInputWidth + paddedInputCol] * dOutputValue;
+                                int paddedInputIndex = channels * paddedInputWidth * paddedInputHeight + paddedInputRow * paddedInputWidth + paddedInputCol;
+                                dFilterTensor[filterPos] += paddedInputTensor[paddedInputIndex] * inputDerivativeValue;
+
                                 // 更新未填充输入的梯度
-                                dUnpaddedInputTensor[unpaddedInputIndex] += filterTensor[filterPos] * dOutputValue;
+                                dUnpaddedInputTensor[unpaddedInputIndex] += filterTensor[filterPos] * inputDerivativeValue;
                             }
                         }
                     }
                 }
                 // 更新偏置项的梯度
-                dFilterBias[filterIndex] += dOutputValue;
+                dFilterBias[filterIndex] += inputDerivativeValue;
+            }
+        }
+    }
+}
+static inline float HorizontalSum256(__m256 v) {
+    __m128 low = _mm256_castps256_ps128(v);
+    __m128 high = _mm256_extractf128_ps(v, 1);
+
+    __m128 sum = _mm_add_ps(low, high);
+
+    sum = _mm_hadd_ps(sum, sum);
+    sum = _mm_hadd_ps(sum, sum);
+
+    return _mm_cvtss_f32(sum);
+}
+void ConvDerivative_AVX2(
+    float* inputDerivativeTensor, int outputWidth, int outputHeight,
+    float* paddedInputTensor,
+    int paddedInputChannels, int paddedInputWidth, int paddedInputHeight,
+    float* filterTensor, int filterNum,
+    int filterWidth, int filterHeight, int stride,
+    int paddingW, int paddingH,
+    float* dUnpaddedInputTensor,
+    float* dFilterTensor, float* dFilterBias) {
+    // 只适合 stride = 1 时加速，其它情况反而更慢
+    const int unpaddedInputWidth =
+        paddedInputWidth - 2 * paddingW;
+
+    const int unpaddedInputHeight =
+        paddedInputHeight - 2 * paddingH;
+
+    const int unpaddedInputArea =
+        unpaddedInputWidth * unpaddedInputHeight;
+
+    const int paddedInputArea =
+        paddedInputWidth * paddedInputHeight;
+
+    const int filterArea = filterWidth * filterHeight;
+
+    const int oneFilterSize =
+        paddedInputChannels * filterArea;
+
+    const int outputPlane = outputWidth * outputHeight;
+
+    const int dInputLength =
+        unpaddedInputArea * paddedInputChannels;
+
+    const int dFilterLength =
+        oneFilterSize * filterNum;
+
+    for (int i = 0; i < dInputLength; i++)
+        dUnpaddedInputTensor[i] = 0.0f;
+
+    for (int i = 0; i < dFilterLength; i++)
+        dFilterTensor[i] = 0.0f;
+
+    for (int i = 0; i < filterNum; i++)
+        dFilterBias[i] = 0.0f;
+
+    const __m256i offsets = _mm256_setr_epi32(
+        0, stride, 2 * stride, 3 * stride,
+        4 * stride, 5 * stride, 6 * stride, 7 * stride
+    );
+
+    // --------------------------------------------------
+    // 1. Filter Gradient + Bias Gradient
+    // --------------------------------------------------
+
+    for (int f = 0; f < filterNum; f++) {
+
+        const int filterBase = f * oneFilterSize;
+        const int outputBase = f * outputPlane;
+
+        // Bias Gradient：对所有输出梯度求和
+        __m256 biasSum = _mm256_setzero_ps();
+
+        int total = outputPlane;
+        int i = 0;
+
+        for (; i + 8 <= total; i += 8) {
+            __m256 grad = _mm256_loadu_ps(
+                inputDerivativeTensor + outputBase + i
+            );
+
+            biasSum = _mm256_add_ps(biasSum, grad);
+        }
+
+        float bias = HorizontalSum256(biasSum);
+
+        for (; i < total; i++) {
+            bias += inputDerivativeTensor[outputBase + i];
+        }
+
+        dFilterBias[f] = bias;
+
+        // Filter Gradient
+        for (int c = 0; c < paddedInputChannels; c++) {
+
+            const int inputChannelBase = c * paddedInputArea;
+            const int filterChannelBase =
+                filterBase + c * filterArea;
+
+            for (int ky = 0; ky < filterHeight; ky++) {
+
+                for (int kx = 0; kx < filterWidth; kx++) {
+
+                    __m256 gradSum = _mm256_setzero_ps();
+
+                    for (int oy = 0; oy < outputHeight; oy++) {
+
+                        const int inputRow =
+                            oy * stride + ky;
+
+                        const int inputBase =
+                            inputChannelBase +
+                            inputRow * paddedInputWidth +
+                            kx;
+
+                        const int outputRowBase =
+                            outputBase + oy * outputWidth;
+
+                        int ox = 0;
+
+                        for (; ox + 8 <= outputWidth; ox += 8) {
+
+                            __m256 input = _mm256_i32gather_ps(
+                                paddedInputTensor + inputBase +
+                                ox * stride,
+                                offsets, 4
+                            );
+
+                            __m256 grad = _mm256_loadu_ps(
+                                inputDerivativeTensor +
+                                outputRowBase + ox
+                            );
+
+                            gradSum = _mm256_fmadd_ps(
+                                input, grad, gradSum
+                            );
+                        }
+
+                        for (; ox < outputWidth; ox++) {
+
+                            float inputValue =
+                                paddedInputTensor[
+                                    inputBase + ox * stride
+                                ];
+
+                            float gradValue =
+                                inputDerivativeTensor[
+                                    outputRowBase + ox
+                                ];
+
+                            dFilterTensor[
+                                filterChannelBase +
+                                    ky * filterWidth + kx
+                            ] += inputValue * gradValue;
+                        }
+                    }
+
+                    dFilterTensor[
+                        filterChannelBase +
+                            ky * filterWidth + kx
+                    ] += HorizontalSum256(gradSum);
+                }
+            }
+        }
+    }
+
+    // --------------------------------------------------
+    // 2. Input Gradient（保留标量版本）
+    // --------------------------------------------------
+
+    for (int f = 0; f < filterNum; f++) {
+
+        const int filterBase = f * oneFilterSize;
+        const int outputBase = f * outputPlane;
+
+        for (int oy = 0; oy < outputHeight; oy++) {
+            for (int ox = 0; ox < outputWidth; ox++) {
+
+                const int inputRows = oy * stride;
+                const int inputCols = ox * stride;
+
+                float grad =
+                    inputDerivativeTensor[
+                        outputBase + oy * outputWidth + ox
+                    ];
+
+                for (int ky = 0; ky < filterHeight; ky++) {
+                    for (int kx = 0; kx < filterWidth; kx++) {
+
+                        const int paddedRow = inputRows + ky;
+                        const int paddedCol = inputCols + kx;
+
+                        const int unpaddedRow = paddedRow - paddingH;
+                        const int unpaddedCol = paddedCol - paddingW;
+
+                        if (unpaddedRow >= 0 &&
+                            unpaddedRow < unpaddedInputHeight &&
+                            unpaddedCol >= 0 &&
+                            unpaddedCol < unpaddedInputWidth) {
+
+                            for (int c = 0;
+                                c < paddedInputChannels; c++) {
+
+                                const int inputIndex =
+                                    c * unpaddedInputArea +
+                                    unpaddedRow * unpaddedInputWidth +
+                                    unpaddedCol;
+
+                                const int filterIndex =
+                                    filterBase +
+                                    c * filterArea +
+                                    ky * filterWidth + kx;
+
+                                dUnpaddedInputTensor[inputIndex] +=
+                                    filterTensor[filterIndex] * grad;
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 }
 
 // pooling functions and their derivatives
-void MaxPooling(float* inputTensor, float* outputTensor, int inputChannels, int inputWidth, int inputHeight, 
+void MaxPooling(float* inputTensor, float* outputTensor, int inputChannels, int inputWidth, int inputHeight,
     int poolingKernelWidth, int poolingKernelHeight, int strideWidth, int strideHeight) {
     // 参数（输入矩阵，输出矩阵，通道数，输入宽度，输入高度，池化宽度，池化高度，步长宽度，步长高度）
     int poolingRows = (inputHeight - poolingKernelHeight) / strideHeight + 1;
@@ -488,16 +765,16 @@ void AvgPooling(float* inputTensor, float* outputTensor, int inputChannels, int 
 void MaxPoolingDerivatives(float* inputTensor, float* inputDerivativeTensor, float* outputDerivativeTensor,
     int Channels, int inputWidth, int inputHeight,
     int poolingKernelWidth, int poolingKernelHeight, int strideWidth, int strideHeight) {
-    /* 
+    /*
         inputTensor: 前向传播时输入到池化层矩阵，
-        inputDerivativeTensor: 反向传播时传向池化层前的导数矩阵，
+        inputDerivativeTensor: 反向传播时传向池化层的导数矩阵，
         outputDerivativeTensor: 反向传播时 Loss 对池化层前一层的导数矩阵，也就是我们要求的导数矩阵
-        
+
         前向传播时的通道数，前向传播时的输入宽度，前向传播时的输入高度，
         池化宽度，池化高度，步长宽度，步长高度）
     */
-    // outputDerivativeTensor 初始化为全 0
 
+    // outputDerivativeTensor 要提前初始化为全 0
     int outputDerivativeTensorLength = Channels * inputWidth * inputHeight;
     for (int i = 0; i < outputDerivativeTensorLength; i++) outputDerivativeTensor[i] = 0.0f;
 
@@ -540,6 +817,9 @@ void MinPoolingDerivatives(float* inputTensor, float* inputDerivativeTensor, flo
         池化宽度，池化高度，步长宽度，步长高度）
     */
     // outputDerivativeTensor 要提前初始化为全 0
+    int outputDerivativeTensorLength = Channels * inputWidth * inputHeight;
+    for (int i = 0; i < outputDerivativeTensorLength; i++) outputDerivativeTensor[i] = 0.0f;
+
     int poolingRows = (inputHeight - poolingKernelHeight) / strideHeight + 1;
     int poolingCols = (inputWidth - poolingKernelWidth) / strideWidth + 1;
     int inputOneChannelSize = inputHeight * inputWidth;
@@ -579,6 +859,9 @@ void AvgPoolingDerivatives(float* inputTensor, float* inputDerivativeTensor, flo
         池化宽度，池化高度，步长宽度，步长高度）
     */
     // outputDerivativeTensor 要提前初始化为全 0
+    int outputDerivativeTensorLength = Channels * inputWidth * inputHeight;
+    for (int i = 0; i < outputDerivativeTensorLength; i++) outputDerivativeTensor[i] = 0.0f;
+
     int poolingRows = (inputHeight - poolingKernelHeight) / strideHeight + 1;
     int poolingCols = (inputWidth - poolingKernelWidth) / strideWidth + 1;
     int inputOneChannelSize = inputHeight * inputWidth;
@@ -603,13 +886,9 @@ void AvgPoolingDerivatives(float* inputTensor, float* inputDerivativeTensor, flo
 }
 
 // faltten 3D tensor to 1D tensor
-void Flatten(float* inputTensor, float* outputTensor, int inputChannels, int inputWidth, int inputHeight) {
-    int inputOneChannelSize = inputHeight * inputWidth;
-    int outputOneChannelSize = inputChannels * inputOneChannelSize;
-    for (int i = 0; i < outputOneChannelSize; i++) {
-        outputTensor[i] = inputTensor[i];
-    }
-    return;
+void Flatten(const float* inputTensor, float* outputTensor, int inputChannels, int inputWidth, int inputHeight) {
+    size_t size = (size_t)inputChannels * inputWidth * inputHeight;
+    memcpy(outputTensor, inputTensor, size * sizeof(float));
 }
 
 // loss functions and their derivatives
@@ -739,23 +1018,17 @@ void PrintTensor4D(float* matrix, int num, int channels, int rows, int cols) {
 }
 
 static int lastPos = -1;
-static double t1 = 0.0;
-static double gettime()
-{
-    // 获取当前时间点
+static long long t1 = 0;
+long long gettime() {
     auto now = std::chrono::high_resolution_clock::now();
-
-    // 转换为毫秒
-    auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
-
-    // 返回当前时间（毫秒）
-    return static_cast<double>(duration);
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        now.time_since_epoch()).count();
 }
 // 会覆盖之前的打印信息，请把要打印的内容放在进度条的后面，progress为当前进度（从1开始到total），total为总进度
 void PrintProgressBar(const char* info, int progress, int total, int barLength) {
     if (barLength <= 0) return;
     if (progress <= 1) t1 = gettime();
-    int pos = (int)(barLength * (float)progress / total);
+    int pos = (int)(barLength * (double)progress / total);
     if (pos == lastPos) return;
     printf("\r%s  [", info);
     for (int i = 0; i < barLength; i++) {
@@ -764,49 +1037,12 @@ void PrintProgressBar(const char* info, int progress, int total, int barLength) 
         else
             printf(" ");
     }
-    double t2 = gettime();
-    printf("] %d/%d  for %.1fs", progress, total, (t2 - t1) / 1000.0f);
+    long long t2 = gettime();
+    printf("] %d/%d  for %.3fs", progress, total, (t2 - t1) / 1000.0f);
     lastPos = pos;
     if (progress == total) {
         printf("\n");
         lastPos = -1;
     }
     fflush(stdout);
-
 }
-
-// file tools
-void Save_WeightTensor(float* weightTensor, int rows, int cols, const char* filename) {
-    FILE* fp = NULL;
-    errno_t err = fopen_s(&fp, filename, "w"); // 注意这里传递的是 &fp，并改为文本模式
-    if (fp == NULL) {
-        printf("File Stream Error: can not open file %s for writing.\n", filename);
-        return;
-    }
-    for (int i = 0; i < rows; ++i) {
-        for (int j = 0; j < cols; ++j) {
-            fprintf(fp, "%.8f ", weightTensor[i * cols + j]); // 以文本形式写入，保留小数点后16位
-        }
-        fprintf(fp, "\n");
-    }
-    fclose(fp);
-}
-void Load_WeightTensor(float* weightTensor, int rows, int cols, const char* filename) {
-    FILE* fp = NULL;
-    errno_t err = fopen_s(&fp, filename, "r"); // 注意这里传递的是 &fp，并改为文本模式
-    if (fp == NULL) {
-        printf("File Stream Error: can not open file %s for reading.\n", filename);
-        return;
-    }
-    for (int i = 0; i < rows; ++i) {
-        for (int j = 0; j < cols; ++j) {
-            fscanf_s(fp, "%f", &weightTensor[i * cols + j]); // 以文本形式读取
-        }
-    }
-    fclose(fp);
-}
-
-
-
-
-
